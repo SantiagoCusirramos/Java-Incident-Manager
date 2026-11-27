@@ -71,4 +71,10 @@ public class Usuario {
     public void setFechaRegistro(LocalDateTime fechaRegistro) {
         this.fechaRegistro = fechaRegistro;
     }
+
+    /** Se muestra en listas y combos de la interfaz. Nunca incluye el hash. */
+    @Override
+    public String toString() {
+        return nombre + " (" + email + ")";
+    }
 }

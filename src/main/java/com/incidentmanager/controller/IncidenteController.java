@@ -2,6 +2,7 @@ package com.incidentmanager.controller;
 
 import com.incidentmanager.exception.IncidenteException;
 import com.incidentmanager.exception.PermisoDenegadoException;
+import com.incidentmanager.model.HistorialEstado;
 import com.incidentmanager.model.Incidente;
 import com.incidentmanager.model.Usuario;
 import com.incidentmanager.service.IncidenteService;
@@ -79,12 +80,7 @@ public class IncidenteController {
             throw new PermisoDenegadoException("Solo los administradores pueden asignar técnicos");
         }
 
-        Incidente inc = incidenteService.getIncidentePorId(incidenteId);
-        if (inc == null) {
-            throw new IncidenteException("El incidente con ID " + incidenteId + " no existe");
-        }
-
-        return incidenteService.asignarTecnico(incidenteId, tecnicoId);
+        return incidenteService.asignarTecnico(incidenteId, tecnicoId, usuarioActual.getId());
     }
 
     public boolean resolverIncidente(int incidenteId, String solucion)
@@ -133,8 +129,17 @@ public class IncidenteController {
             usuarioActual.getId(), usuarioActual.getRol());
     }
 
-    public Incidente buscarIncidente(int id) {
-        return incidenteService.getIncidentePorId(id);
+    public Incidente buscarIncidente(int id) throws IncidenteException, PermisoDenegadoException {
+        if (usuarioActual == null) {
+            throw new PermisoDenegadoException("Debe iniciar sesión");
+        }
+        return incidenteService.getIncidente(id, usuarioActual);
+    }
+
+    public List<HistorialEstado> listarHistorial(int incidenteId)
+            throws IncidenteException, PermisoDenegadoException {
+        buscarIncidente(incidenteId); // control de acceso
+        return incidenteService.getHistorial(incidenteId);
     }
 
     public boolean agregarComentario(int incidenteId, String mensaje)

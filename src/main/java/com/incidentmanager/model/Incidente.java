@@ -11,6 +11,7 @@ public class Incidente {
     private String descripcion;
     private LocalDateTime fechaCreacion;
     private LocalDateTime fechaActualizacion;
+    private LocalDateTime fechaResolucion;
     private int usuarioId;
     private Integer tecnicoId;
     private EstadoIncidente estado;
@@ -49,6 +50,14 @@ public class Incidente {
 
     public LocalDateTime getFechaActualizacion() {
         return fechaActualizacion;
+    }
+
+    public LocalDateTime getFechaResolucion() {
+        return fechaResolucion;
+    }
+
+    public void setFechaResolucion(LocalDateTime fechaResolucion) {
+        this.fechaResolucion = fechaResolucion;
     }
 
     public int getUsuarioId() {

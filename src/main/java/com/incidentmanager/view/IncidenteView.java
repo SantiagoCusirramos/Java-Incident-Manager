@@ -3,6 +3,7 @@ package com.incidentmanager.view;
 import com.incidentmanager.controller.IncidenteController;
 import com.incidentmanager.exception.IncidenteException;
 import com.incidentmanager.exception.PermisoDenegadoException;
+import com.incidentmanager.model.HistorialEstado;
 import com.incidentmanager.model.Incidente;
 import com.incidentmanager.model.Usuario;
 import com.incidentmanager.service.UsuarioService;
@@ -25,7 +26,9 @@ import javafx.scene.text.Font;
 import javafx.scene.text.FontWeight;
 
 import java.time.LocalDate;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 
 /**
@@ -40,6 +43,7 @@ public class IncidenteView {
     private Usuario usuarioActual;
     private TableView<Incidente> tablaIncidentes;
     private ObservableList<Incidente> datosIncidentes;
+    private final Map<Integer, String> nombres = new HashMap<>();
 
     // Límites de longitud visibles al usuario [SEC-012]
     private static final int MAX_TITULO      = 200;
@@ -141,7 +145,7 @@ public class IncidenteView {
         TableColumn<Incidente, String> colTecnico = new TableColumn<>("Tecnico");
         colTecnico.setCellValueFactory(cd -> {
             Integer tId = cd.getValue().getTecnicoId();
-            return new SimpleStringProperty(tId != null ? String.valueOf(tId) : "Sin asignar");
+            return new SimpleStringProperty(tId != null ? nombreUsuario(tId) : "Sin asignar");
         });
 
         tablaIncidentes.getColumns().addAll(colId, colTitulo, colEstado, colPrioridad, colFecha, colTecnico);
@@ -165,6 +169,7 @@ public class IncidenteView {
     }
 
     private void cargarIncidentes() {
+        nombres.clear();
         List<Incidente> incidentes = incidenteController.listarIncidentes();
         datosIncidentes.setAll(incidentes);
     }
@@ -262,13 +267,30 @@ public class IncidenteView {
             new Label("Estado: " + inc.getEstado().name()),
             new Label("Prioridad: " + inc.getPrioridad().name() + " - " + inc.getPrioridad().getDescripcion()),
             new Label("Fecha creacion: " + inc.getFechaCreacion()),
-            new Label("Usuario ID: " + inc.getUsuarioId()),
-            new Label("Tecnico ID: " + (inc.getTecnicoId() != null ? inc.getTecnicoId() : "Sin asignar"))
+            new Label("Reportado por: " + nombreUsuario(inc.getUsuarioId())),
+            new Label("Tecnico: " + (inc.getTecnicoId() != null ? nombreUsuario(inc.getTecnicoId()) : "Sin asignar"))
         );
+
+        if (inc.getFechaResolucion() != null) {
+            contenido.getChildren().add(new Label("Fecha resolucion: " + inc.getFechaResolucion().withNano(0)));
+        }
 
         if (inc.getFechaActualizacion() != null) {
             contenido.getChildren().add(
                 new Label("Ultima actualizacion: " + inc.getFechaActualizacion()));
+        }
+
+        Label lblHistorial = new Label("\nHistorial de estados:");
+        lblHistorial.setFont(Font.font("Arial", FontWeight.BOLD, 14));
+        contenido.getChildren().add(lblHistorial);
+        try {
+            for (HistorialEstado h : incidenteController.listarHistorial(inc.getId())) {
+                String desde = h.getEstadoAnterior() != null ? h.getEstadoAnterior().name() + " → " : "Creado: ";
+                contenido.getChildren().add(new Label("  [" + h.getFechaCambio().withNano(0) + "] " +
+                    desde + h.getEstadoNuevo().name() + " (" + nombreUsuario(h.getUsuarioId()) + ")"));
+            }
+        } catch (IncidenteException | PermisoDenegadoException ex) {
+            contenido.getChildren().add(new Label("  " + ex.getMessage()));
         }
 
         Label lblComentarios = new Label("\nComentarios:");
@@ -417,6 +439,17 @@ public class IncidenteView {
                 mostrarInfo("Estado cambiado a: " + estado.name());
             } catch (IncidenteException | PermisoDenegadoException ex) {
                 mostrarError("Error", ex.getMessage());
+            }
+        });
+    }
+
+    /** Caché de nombres para no consultar la BD en cada celda; se limpia al recargar. */
+    private String nombreUsuario(int id) {
+        return nombres.computeIfAbsent(id, k -> {
+            try {
+                return usuarioService.obtenerUsuario(k).getNombre();
+            } catch (Exception e) {
+                return "#" + k;
             }
         });
     }

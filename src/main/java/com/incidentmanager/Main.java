@@ -14,6 +14,11 @@ public class Main extends Application {
         loginView.mostrar(primaryStage);
     }
 
+    @Override
+    public void stop() {
+        ConexionBD.cerrarPool();
+    }
+
     public static void main(String[] args) {
         launch(args);
     }

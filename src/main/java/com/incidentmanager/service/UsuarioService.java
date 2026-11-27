@@ -19,8 +19,8 @@ import java.util.List;
  */
 public class UsuarioService {
 
-    private UsuarioDAO usuarioDAO;
-    private Validador validador;
+    private final UsuarioDAO usuarioDAO;
+    private final Validador validador = new Validador();
 
     private static final int BCRYPT_ROUNDS     = 12;
     private static final int MAX_INTENTOS      = 5;
@@ -32,8 +32,11 @@ public class UsuarioService {
     static final int MAX_PASSWORD = 128;
 
     public UsuarioService() {
-        this.usuarioDAO = new UsuarioDAOImpl();
-        this.validador  = new Validador();
+        this(new UsuarioDAOImpl());
+    }
+
+    public UsuarioService(UsuarioDAO usuarioDAO) {
+        this.usuarioDAO = usuarioDAO;
     }
 
     // -------------------------------------------------------------------------
@@ -157,12 +160,22 @@ public class UsuarioService {
     public Usuario actualizarUsuario(int id, String nombre, String email, RolUsuario rol)
             throws UsuarioException {
 
+        if (rol == null) {
+            throw new UsuarioException("El rol es obligatorio");
+        }
+
         Usuario usuario = usuarioDAO.buscar(id);
         if (usuario == null) {
             throw new UsuarioException("Usuario no encontrado");
         }
 
-        String emailNormalizado = (email != null) ? email.toLowerCase().trim() : "";
+        // No dejar el sistema sin administradores
+        if (usuario.getRol() == RolUsuario.ADMIN && rol != RolUsuario.ADMIN
+                && usuarioDAO.listarPorRol(RolUsuario.ADMIN).size() <= 1) {
+            throw new UsuarioException("No se puede quitar el rol al único administrador del sistema");
+        }
+
+        String emailNormalizado = (email != null) ? email.toLowerCase().trim() : usuario.getEmail();
 
         if (!usuario.getEmail().equals(emailNormalizado)) {
             if (!validador.validarEmail(emailNormalizado)) {

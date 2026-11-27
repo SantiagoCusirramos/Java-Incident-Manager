@@ -55,7 +55,7 @@ public class IncidenteDAOImpl implements IncidenteDAO {
     public boolean actualizar(Incidente incidente) {
         String sql = "UPDATE incidentes " +
                      "SET titulo = ?, descripcion = ?, fecha_actualizacion = ?, " +
-                     "    tecnico_id = ?, estado = ?, prioridad = ? " +
+                     "    tecnico_id = ?, estado = ?, prioridad = ?, fecha_resolucion = ? " +
                      "WHERE id = ?";
 
         try (Connection conn = ConexionBD.getConnection();
@@ -71,7 +71,12 @@ public class IncidenteDAOImpl implements IncidenteDAO {
             }
             pstmt.setString(5, incidente.getEstado().name());
             pstmt.setString(6, incidente.getPrioridad().name());
-            pstmt.setInt(7, incidente.getId());
+            if (incidente.getFechaResolucion() != null) {
+                pstmt.setTimestamp(7, Timestamp.valueOf(incidente.getFechaResolucion()));
+            } else {
+                pstmt.setNull(7, Types.TIMESTAMP);
+            }
+            pstmt.setInt(8, incidente.getId());
 
             return pstmt.executeUpdate() > 0;
         } catch (SQLException e) {
@@ -198,6 +203,9 @@ public class IncidenteDAOImpl implements IncidenteDAO {
 
         Timestamp fechaAct = rs.getTimestamp("fecha_actualizacion");
         if (fechaAct != null) inc.setFechaActualizacion(fechaAct.toLocalDateTime());
+
+        Timestamp fechaRes = rs.getTimestamp("fecha_resolucion");
+        if (fechaRes != null) inc.setFechaResolucion(fechaRes.toLocalDateTime());
 
         return inc;
     }

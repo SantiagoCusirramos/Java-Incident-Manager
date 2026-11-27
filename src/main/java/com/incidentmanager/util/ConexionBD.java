@@ -4,33 +4,48 @@ import com.zaxxer.hikari.HikariConfig;
 import com.zaxxer.hikari.HikariDataSource;
 import org.mindrot.jbcrypt.BCrypt;
 
+import java.io.IOException;
+import java.io.InputStream;
+import java.nio.charset.StandardCharsets;
 import java.sql.Connection;
+import java.sql.DatabaseMetaData;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
+import java.util.Arrays;
+import java.util.List;
+import java.util.stream.Collectors;
 
 public class ConexionBD {
 
-    private static final HikariDataSource dataSource;
+    /** Se crea en la primera conexión, no al cargar la clase. */
+    private static HikariDataSource dataSource;
 
-    static {
+    private ConexionBD() {}
+
+    private static synchronized HikariDataSource pool() {
+        if (dataSource == null) {
+            dataSource = crearPool();
+        }
+        return dataSource;
+    }
+
+    private static HikariDataSource crearPool() {
         String dbUrl  = System.getenv("DB_URL");
         String dbUser = System.getenv("DB_USER");
         String dbPass = System.getenv("DB_PASS");
 
         if (dbUrl == null || dbUrl.isBlank()) {
-            throw new ExceptionInInitializerError(
+            throw new IllegalStateException(
                 "Variable de entorno DB_URL no configurada. " +
                 "Ejemplo: DB_URL=jdbc:mysql://localhost:3306/sistema_incidentes?serverTimezone=UTC");
         }
         if (dbUser == null || dbUser.isBlank()) {
-            throw new ExceptionInInitializerError(
-                "Variable de entorno DB_USER no configurada.");
+            throw new IllegalStateException("Variable de entorno DB_USER no configurada.");
         }
         if (dbPass == null) {
-            throw new ExceptionInInitializerError(
-                "Variable de entorno DB_PASS no configurada.");
+            throw new IllegalStateException("Variable de entorno DB_PASS no configurada.");
         }
 
         HikariConfig config = new HikariConfig();
@@ -42,126 +57,76 @@ public class ConexionBD {
         config.setConnectionTimeout(30_000);
         config.setIdleTimeout(600_000);
         config.setMaxLifetime(1_800_000);
-        config.setConnectionTestQuery("SELECT 1");
-
-        dataSource = new HikariDataSource(config);
+        return new HikariDataSource(config);
     }
-
-    private ConexionBD() {}
 
     public static Connection getConnection() throws SQLException {
-        return dataSource.getConnection();
+        return pool().getConnection();
     }
 
-    public static void cerrarPool() {
+    public static synchronized void cerrarPool() {
         if (dataSource != null && !dataSource.isClosed()) {
             dataSource.close();
             System.out.println("Pool de conexiones cerrado.");
         }
     }
 
+    private static final String SCHEMA = "/db/schema.sql";
+
+    /**
+     * Columnas agregadas después de la primera versión. Las bases creadas con los
+     * scripts viejos no las tienen y CREATE TABLE IF NOT EXISTS no las agrega.
+     */
+    private static final String[][] MIGRACIONES = {
+        {"usuarios",   "ultimo_login",      "TIMESTAMP NULL"},
+        {"usuarios",   "intentos_fallidos", "INT NOT NULL DEFAULT 0"},
+        {"usuarios",   "bloqueado_hasta",   "TIMESTAMP NULL"},
+        {"incidentes", "fecha_resolucion",  "TIMESTAMP NULL"},
+    };
+
+    /** Crea las tablas desde db/schema.sql, aplica migraciones y crea el admin inicial. */
     public static void inicializarBaseDatos() {
-        String crearTablaUsuarios = """
-            CREATE TABLE IF NOT EXISTS usuarios (
-                id INT PRIMARY KEY AUTO_INCREMENT,
-                nombre VARCHAR(100) NOT NULL,
-                email VARCHAR(100) UNIQUE NOT NULL,
-                password VARCHAR(255) NOT NULL,
-                rol ENUM('ADMIN', 'TECNICO', 'USUARIO') NOT NULL,
-                telefono VARCHAR(20),
-                activo BOOLEAN DEFAULT TRUE,
-                fecha_registro TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                ultimo_login TIMESTAMP NULL,
-                intentos_fallidos INT NOT NULL DEFAULT 0,
-                bloqueado_hasta TIMESTAMP NULL,
-                INDEX idx_email (email),
-                INDEX idx_rol (rol)
-            )
-            """;
-
-        String crearTablaIncidentes = """
-            CREATE TABLE IF NOT EXISTS incidentes (
-                id INT PRIMARY KEY AUTO_INCREMENT,
-                titulo VARCHAR(200) NOT NULL,
-                descripcion TEXT NOT NULL,
-                fecha_creacion TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                fecha_actualizacion TIMESTAMP NULL ON UPDATE CURRENT_TIMESTAMP,
-                fecha_resolucion TIMESTAMP NULL,
-                usuario_id INT NOT NULL,
-                tecnico_id INT NULL,
-                estado ENUM('PENDIENTE', 'EN_PROCESO', 'RESUELTO', 'CERRADO') NOT NULL DEFAULT 'PENDIENTE',
-                prioridad ENUM('BAJA', 'MEDIA', 'ALTA', 'CRITICA') NOT NULL DEFAULT 'MEDIA',
-                tiempo_resolucion_horas INT,
-                FOREIGN KEY (usuario_id) REFERENCES usuarios(id) ON DELETE CASCADE,
-                FOREIGN KEY (tecnico_id) REFERENCES usuarios(id) ON DELETE SET NULL,
-                INDEX idx_estado (estado),
-                INDEX idx_usuario (usuario_id),
-                INDEX idx_tecnico (tecnico_id),
-                INDEX idx_prioridad (prioridad)
-            )
-            """;
-
-        String crearTablaComentarios = """
-            CREATE TABLE IF NOT EXISTS comentarios (
-                id INT PRIMARY KEY AUTO_INCREMENT,
-                incidente_id INT NOT NULL,
-                usuario_id INT NOT NULL,
-                mensaje TEXT NOT NULL,
-                es_interno BOOLEAN DEFAULT FALSE,
-                fecha TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                FOREIGN KEY (incidente_id) REFERENCES incidentes(id) ON DELETE CASCADE,
-                FOREIGN KEY (usuario_id) REFERENCES usuarios(id) ON DELETE CASCADE,
-                INDEX idx_incidente (incidente_id)
-            )
-            """;
-
-        String crearTablaHistorial = """
-            CREATE TABLE IF NOT EXISTS historial_estados (
-                id INT PRIMARY KEY AUTO_INCREMENT,
-                incidente_id INT NOT NULL,
-                estado_anterior ENUM('PENDIENTE', 'EN_PROCESO', 'RESUELTO', 'CERRADO'),
-                estado_nuevo ENUM('PENDIENTE', 'EN_PROCESO', 'RESUELTO', 'CERRADO') NOT NULL,
-                usuario_id INT NOT NULL,
-                comentario TEXT,
-                fecha_cambio TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                FOREIGN KEY (incidente_id) REFERENCES incidentes(id) ON DELETE CASCADE,
-                FOREIGN KEY (usuario_id) REFERENCES usuarios(id),
-                INDEX idx_incidente_fecha (incidente_id, fecha_cambio)
-            )
-            """;
-
-        String crearTablaNotificaciones = """
-            CREATE TABLE IF NOT EXISTS notificaciones (
-                id INT PRIMARY KEY AUTO_INCREMENT,
-                usuario_id INT NOT NULL,
-                incidente_id INT,
-                titulo VARCHAR(200) NOT NULL,
-                mensaje TEXT NOT NULL,
-                leido BOOLEAN DEFAULT FALSE,
-                fecha_creacion TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                fecha_lectura TIMESTAMP NULL,
-                FOREIGN KEY (usuario_id) REFERENCES usuarios(id) ON DELETE CASCADE,
-                FOREIGN KEY (incidente_id) REFERENCES incidentes(id) ON DELETE SET NULL,
-                INDEX idx_usuario_leido (usuario_id, leido)
-            )
-            """;
-
         try (Connection conn = getConnection();
              Statement stmt = conn.createStatement()) {
 
-            stmt.execute(crearTablaUsuarios);
-            stmt.execute(crearTablaIncidentes);
-            stmt.execute(crearTablaComentarios);
-            stmt.execute(crearTablaHistorial);
-            stmt.execute(crearTablaNotificaciones);
-
+            for (String sentencia : leerSentencias(SCHEMA)) {
+                stmt.execute(sentencia);
+            }
+            aplicarMigraciones(conn, stmt);
             insertarAdminInicial(conn);
 
             System.out.println("Base de datos inicializada correctamente.");
 
-        } catch (SQLException e) {
+        } catch (SQLException | IOException e) {
             System.err.println("Error al inicializar la base de datos: " + e.getMessage());
             throw new RuntimeException("No se pudo inicializar la base de datos.", e);
+        }
+    }
+
+    /** Lee un script SQL del classpath y lo separa en sentencias (ignora comentarios "--"). */
+    static List<String> leerSentencias(String recurso) throws IOException {
+        try (InputStream in = ConexionBD.class.getResourceAsStream(recurso)) {
+            if (in == null) throw new IOException("No se encontró " + recurso + " en el classpath");
+            String sinComentarios = new String(in.readAllBytes(), StandardCharsets.UTF_8)
+                .lines()
+                .filter(l -> !l.trim().startsWith("--"))
+                .collect(Collectors.joining("\n"));
+            return Arrays.stream(sinComentarios.split(";"))
+                .map(String::trim)
+                .filter(sql -> !sql.isEmpty())
+                .collect(Collectors.toList());
+        }
+    }
+
+    private static void aplicarMigraciones(Connection conn, Statement stmt) throws SQLException {
+        DatabaseMetaData meta = conn.getMetaData();
+        for (String[] m : MIGRACIONES) {
+            try (ResultSet rs = meta.getColumns(conn.getCatalog(), null, m[0], m[1])) {
+                if (!rs.next()) {
+                    stmt.execute("ALTER TABLE " + m[0] + " ADD COLUMN " + m[1] + " " + m[2]);
+                    System.out.println("Migración aplicada: " + m[0] + "." + m[1]);
+                }
+            }
         }
     }
 

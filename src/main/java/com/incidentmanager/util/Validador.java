@@ -16,10 +16,10 @@ public class Validador {
     // Ahora: exige dominio con etiquetas separadas por puntos, TLD >= 2 chars
     private static final Pattern EMAIL_PATTERN =
             Pattern.compile(
-                "^[A-Za-z0-9+_.-]+" +           // parte local
+                "^[A-Za-z0-9+_.-]+" +                                 // parte local
                 "@" +
-                "(?:[A-Za-z0-9-]+\\.)" +         // al menos un subdominio seguido de punto
-                "[A-Za-z]{2,}$"                   // TLD de mínimo 2 letras
+                "(?:[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?\\.)+" +  // una o más etiquetas (ucsm.edu.)
+                "[A-Za-z]{2,}$"                                         // TLD de mínimo 2 letras
             );
 
     public boolean validarEmail(String email) {

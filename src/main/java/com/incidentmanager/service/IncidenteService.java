@@ -1,13 +1,19 @@
 package com.incidentmanager.service;
 
 import com.incidentmanager.dao.ComentarioDAO;
+import com.incidentmanager.dao.HistorialEstadoDAO;
 import com.incidentmanager.dao.IncidenteDAO;
+import com.incidentmanager.dao.UsuarioDAO;
+import com.incidentmanager.dao.impl.ComentarioDAOImpl;
+import com.incidentmanager.dao.impl.HistorialEstadoDAOImpl;
+import com.incidentmanager.dao.impl.IncidenteDAOImpl;
+import com.incidentmanager.dao.impl.UsuarioDAOImpl;
 import com.incidentmanager.exception.IncidenteException;
 import com.incidentmanager.exception.PermisoDenegadoException;
 import com.incidentmanager.model.Comentario;
+import com.incidentmanager.model.HistorialEstado;
 import com.incidentmanager.model.Incidente;
 import com.incidentmanager.model.Usuario;
-import com.incidentmanager.dao.UsuarioDAO;
 import com.incidentmanager.model.enums.EstadoIncidente;
 import com.incidentmanager.model.enums.Prioridad;
 import com.incidentmanager.model.enums.RolUsuario;
@@ -18,61 +24,64 @@ import java.util.List;
 import java.util.Objects;
 
 /**
- * Correcciones aplicadas:
- *  [SEC-005] IDOR: agregarComentario y getComentarios verifican autorización.
- *  [SEC-006] cerrarIncidente recibe el rol del usuario para autorizar correctamente.
- *  [SEC-007] Comparación de tecnicoId con Objects.equals() para evitar bug de autoboxing.
- *  [SEC-012] Validaciones de longitud máxima en entradas de texto.
- *  [BUG-001] resolverIncidente: ADMIN puede resolver cualquier incidente sin importar
- *             tecnicoId asignado. Solo TECNICO está restringido al suyo.
- *  [BUG-002] [BUG-003] cambiarEstado: verifica que el TECNICO tenga asignado ese incidente.
- *             El ADMIN puede cambiar el estado de cualquier incidente.
- *  [BUG-004] cambiarEstado: valida transiciones de estado permitidas. No se puede saltar
- *             pasos en el flujo PENDIENTE → EN_PROCESO → RESUELTO → CERRADO.
- *  [BUG-006] asignarTecnico: verifica que el usuario con tecnicoId tenga rol TECNICO.
- *  [BUG-007] resolverIncidente: verifica que no esté ya en estado RESUELTO para evitar
- *             comentarios de solución duplicados.
- *  [BUG-008] resolverIncidente: verifica que el incidente esté en estado EN_PROCESO.
- *  [BUG-011] agregarComentario: no permite comentar en incidentes CERRADOS.
+ * Reglas de negocio de los incidentes.
+ *
+ * Flujo de estados (único punto de verdad: {@link #validarTransicion}):
+ * <pre>
+ *   PENDIENTE ──asignar técnico──▶ EN_PROCESO ──resolver──▶ RESUELTO ──cerrar──▶ CERRADO
+ *                                      └────────────cerrar───────────────────────▲
+ * </pre>
+ *
+ * Permisos:
+ *  - ADMIN: todo.
+ *  - TECNICO: solo los incidentes que tiene asignados.
+ *  - USUARIO: solo los incidentes que creó (ver y comentar).
+ *
+ * Cada cambio de estado queda registrado en historial_estados.
  */
 public class IncidenteService {
 
-    // Límites de longitud [SEC-012]
     static final int MAX_TITULO      = 200;
     static final int MAX_DESCRIPCION = 5000;
     static final int MAX_COMENTARIO  = 2000;
     static final int MAX_SOLUCION    = 3000;
 
-    private IncidenteDAO incidenteDAO;
-    private ComentarioDAO comentarioDAO;
-    private UsuarioDAO usuarioDAO;
+    private final IncidenteDAO incidenteDAO;
+    private final ComentarioDAO comentarioDAO;
+    private final UsuarioDAO usuarioDAO;
+    private final HistorialEstadoDAO historialDAO;
 
     public IncidenteService() {
-        this.incidenteDAO  = new com.incidentmanager.dao.impl.IncidenteDAOImpl();
-        this.comentarioDAO = new com.incidentmanager.dao.impl.ComentarioDAOImpl();
-        this.usuarioDAO    = new com.incidentmanager.dao.impl.UsuarioDAOImpl();
+        this(new IncidenteDAOImpl(), new ComentarioDAOImpl(),
+             new UsuarioDAOImpl(), new HistorialEstadoDAOImpl());
+    }
+
+    public IncidenteService(IncidenteDAO incidenteDAO, ComentarioDAO comentarioDAO,
+                            UsuarioDAO usuarioDAO, HistorialEstadoDAO historialDAO) {
+        this.incidenteDAO  = incidenteDAO;
+        this.comentarioDAO = comentarioDAO;
+        this.usuarioDAO    = usuarioDAO;
+        this.historialDAO  = historialDAO;
     }
 
     // -------------------------------------------------------------------------
-    // Crear incidente
+    // Crear
     // -------------------------------------------------------------------------
 
     public Incidente crearIncidente(String titulo, String descripcion,
                                     int usuarioId, Prioridad prioridad)
             throws IncidenteException {
 
-        if (titulo != null && titulo.length() > MAX_TITULO) {
+        validarTexto(titulo, "El título", MAX_TITULO);
+        validarTexto(descripcion, "La descripción", MAX_DESCRIPCION);
+        if (prioridad == null) {
             throw new IncidenteException(
-                "El título no puede superar " + MAX_TITULO + " caracteres");
-        }
-        if (descripcion != null && descripcion.length() > MAX_DESCRIPCION) {
-            throw new IncidenteException(
-                "La descripción no puede superar " + MAX_DESCRIPCION + " caracteres");
+                "La prioridad es obligatoria. Valores válidos: BAJA, MEDIA, ALTA, CRITICA");
         }
 
         Incidente inc = new Incidente();
-        inc.setTitulo(titulo);
-        inc.setDescripcion(descripcion);
+        inc.setTitulo(titulo.trim());
+        inc.setDescripcion(descripcion.trim());
         inc.setUsuarioId(usuarioId);
         inc.setPrioridad(prioridad);
         inc.setEstado(EstadoIncidente.PENDIENTE);
@@ -82,6 +91,7 @@ public class IncidenteService {
         if (id == -1) {
             throw new IncidenteException("No se pudo guardar el incidente en la base de datos.");
         }
+        registrarCambio(id, null, EstadoIncidente.PENDIENTE, usuarioId);
         return incidenteDAO.buscar(id);
     }
 
@@ -90,15 +100,25 @@ public class IncidenteService {
     // -------------------------------------------------------------------------
 
     /**
-     * [BUG-006] Verifica que el usuario con tecnicoId tenga rol TECNICO antes de asignar.
+     * Asigna (o reasigna) un técnico. Solo un ADMIN puede hacerlo y solo sobre
+     * incidentes abiertos: asignar uno RESUELTO o CERRADO lo reabría sin control.
      */
-    public boolean asignarTecnico(int incidenteId, int tecnicoId) throws IncidenteException {
-        Incidente inc = incidenteDAO.buscar(incidenteId);
-        if (inc == null) {
-            throw new IncidenteException("Incidente no encontrado");
+    public boolean asignarTecnico(int incidenteId, int tecnicoId, int actorId)
+            throws IncidenteException, PermisoDenegadoException {
+
+        Usuario actor = buscarActor(actorId);
+        if (actor.getRol() != RolUsuario.ADMIN) {
+            throw new PermisoDenegadoException("Solo los administradores pueden asignar técnicos");
         }
 
-        // [BUG-006] Validar que el usuario destino tenga rol TECNICO
+        Incidente inc = buscarIncidente(incidenteId);
+        EstadoIncidente anterior = inc.getEstado();
+        if (anterior != EstadoIncidente.PENDIENTE && anterior != EstadoIncidente.EN_PROCESO) {
+            throw new IncidenteException(
+                "Solo se puede asignar un técnico a incidentes PENDIENTES o EN_PROCESO. " +
+                "Estado actual: " + anterior.name());
+        }
+
         Usuario candidato = usuarioDAO.buscar(tecnicoId);
         if (candidato == null) {
             throw new IncidenteException("El usuario con ID " + tecnicoId + " no existe");
@@ -110,106 +130,107 @@ public class IncidenteService {
 
         inc.setTecnicoId(tecnicoId);
         inc.setEstado(EstadoIncidente.EN_PROCESO);
-        return incidenteDAO.actualizar(inc);
+        boolean ok = incidenteDAO.actualizar(inc);
+        if (ok && anterior != EstadoIncidente.EN_PROCESO) {
+            registrarCambio(incidenteId, anterior, EstadoIncidente.EN_PROCESO, actorId);
+        }
+        return ok;
     }
 
     // -------------------------------------------------------------------------
-    // Resolver incidente
+    // Resolver
     // -------------------------------------------------------------------------
 
     /**
-     * [BUG-001] ADMIN puede resolver cualquier incidente (sin importar tecnicoId).
-     *            TECNICO solo puede resolver el incidente que tiene asignado.
-     * [BUG-007] Impide doble resolución (si ya está RESUELTO, rechaza).
-     * [BUG-008] Solo permite resolver si el incidente está en estado EN_PROCESO.
-     * [SEC-007] Usa Objects.equals() para comparar Integer con int.
+     * Solo el técnico asignado o un ADMIN, solo desde EN_PROCESO y siempre con
+     * una solución escrita (queda como comentario "SOLUCIÓN: ...").
      */
     public boolean resolverIncidente(int incidenteId, String solucion, int usuarioId)
             throws IncidenteException, PermisoDenegadoException {
 
-        Incidente inc = incidenteDAO.buscar(incidenteId);
-        if (inc == null) {
-            throw new IncidenteException("Incidente no encontrado");
-        }
+        Incidente inc = buscarIncidente(incidenteId);
+        Usuario actor = buscarActor(usuarioId);
+        exigirAdminOTecnicoAsignado(inc, actor,
+            "Solo el técnico asignado o un administrador puede resolver este incidente");
 
-        // [BUG-007] Evitar doble resolución
         if (inc.getEstado() == EstadoIncidente.RESUELTO) {
             throw new IncidenteException("El incidente ya fue resuelto anteriormente");
         }
-
-        // [BUG-008] Solo se puede resolver desde EN_PROCESO
-        if (inc.getEstado() != EstadoIncidente.EN_PROCESO) {
-            throw new IncidenteException(
-                "Solo se puede resolver un incidente que esté en estado EN_PROCESO. " +
-                "Estado actual: " + inc.getEstado().name());
-        }
-
-        // [BUG-001] Obtener el usuario que realiza la acción para conocer su rol
-        Usuario actor = usuarioDAO.buscar(usuarioId);
-        if (actor == null) {
-            throw new PermisoDenegadoException("Usuario no encontrado");
-        }
-
-        boolean esAdmin           = actor.getRol() == RolUsuario.ADMIN;
-        boolean esTecnicoAsignado = actor.getRol() == RolUsuario.TECNICO &&
-                                    Objects.equals(inc.getTecnicoId(), usuarioId);
-
-        // ADMIN puede resolver cualquier incidente; TECNICO solo el suyo
-        if (!esAdmin && !esTecnicoAsignado) {
-            throw new PermisoDenegadoException(
-                "Solo el técnico asignado o un administrador puede resolver este incidente");
-        }
-
-        // [SEC-012] Validar longitud de solución
-        if (solucion != null && solucion.length() > MAX_SOLUCION) {
-            throw new IncidenteException(
-                "La solución no puede superar " + MAX_SOLUCION + " caracteres");
-        }
+        validarTransicion(inc.getEstado(), EstadoIncidente.RESUELTO);
+        validarTexto(solucion, "La solución", MAX_SOLUCION);
 
         Comentario comentario = new Comentario();
         comentario.setIncidenteId(incidenteId);
         comentario.setUsuarioId(usuarioId);
-        comentario.setMensaje("SOLUCIÓN: " + solucion);
+        comentario.setMensaje("SOLUCIÓN: " + solucion.trim());
         comentario.setFecha(LocalDateTime.now());
         comentarioDAO.crear(comentario);
 
-        inc.setEstado(EstadoIncidente.RESUELTO);
-        inc.setFechaActualizacion(LocalDateTime.now());
-        return incidenteDAO.actualizar(inc);
+        return aplicarEstado(inc, EstadoIncidente.RESUELTO, usuarioId);
     }
 
     // -------------------------------------------------------------------------
-    // Cerrar incidente
+    // Cerrar
     // -------------------------------------------------------------------------
 
     /**
-     * [SEC-006] ADMIN puede cerrar cualquier incidente.
-     *            TECNICO solo puede cerrar el que tiene asignado.
+     * Cierra desde EN_PROCESO o RESUELTO. Antes no validaba el estado: se podía
+     * cerrar un incidente PENDIENTE (sin técnico) o cerrar dos veces.
      */
     public boolean cerrarIncidente(int incidenteId, int usuarioId, RolUsuario rol)
             throws IncidenteException, PermisoDenegadoException {
 
-        Incidente inc = incidenteDAO.buscar(incidenteId);
-        if (inc == null) {
-            throw new IncidenteException("Incidente no encontrado");
-        }
+        Incidente inc = buscarIncidente(incidenteId);
 
         boolean esAdmin           = rol == RolUsuario.ADMIN;
         boolean esTecnicoAsignado = rol == RolUsuario.TECNICO &&
                                     Objects.equals(inc.getTecnicoId(), usuarioId);
-
         if (!esAdmin && !esTecnicoAsignado) {
-            throw new PermisoDenegadoException(
-                "No está autorizado para cerrar este incidente");
+            throw new PermisoDenegadoException("No está autorizado para cerrar este incidente");
         }
 
-        inc.setEstado(EstadoIncidente.CERRADO);
-        inc.setFechaActualizacion(LocalDateTime.now());
-        return incidenteDAO.actualizar(inc);
+        validarTransicion(inc.getEstado(), EstadoIncidente.CERRADO);
+        return aplicarEstado(inc, EstadoIncidente.CERRADO, usuarioId);
     }
 
     // -------------------------------------------------------------------------
-    // Listar incidentes
+    // Cambiar estado (diálogo genérico de la UI)
+    // -------------------------------------------------------------------------
+
+    /**
+     * Cambio de estado genérico. Delega en las mismas reglas que las acciones
+     * específicas: no permite pasar a EN_PROCESO sin técnico ni marcar RESUELTO
+     * sin escribir una solución.
+     */
+    public boolean cambiarEstado(int incidenteId, EstadoIncidente nuevoEstado, int usuarioId)
+            throws IncidenteException, PermisoDenegadoException {
+
+        if (nuevoEstado == null) {
+            throw new IncidenteException("El estado no es válido");
+        }
+
+        Incidente inc = buscarIncidente(incidenteId);
+        Usuario actor = buscarActor(usuarioId);
+        exigirAdminOTecnicoAsignado(inc, actor,
+            "No está autorizado para cambiar el estado de este incidente. " +
+            "Solo el técnico asignado o un administrador puede hacerlo.");
+
+        validarTransicion(inc.getEstado(), nuevoEstado);
+
+        if (nuevoEstado == EstadoIncidente.EN_PROCESO && inc.getTecnicoId() == null) {
+            throw new IncidenteException(
+                "Asigne un técnico para pasar el incidente a EN_PROCESO");
+        }
+        if (nuevoEstado == EstadoIncidente.RESUELTO) {
+            throw new IncidenteException(
+                "Para marcar un incidente como RESUELTO use la acción \"Resolver\" y describa la solución");
+        }
+
+        return aplicarEstado(inc, nuevoEstado, usuarioId);
+    }
+
+    // -------------------------------------------------------------------------
+    // Consultas
     // -------------------------------------------------------------------------
 
     public List<Incidente> getIncidentesPorUsuario(int usuarioId, RolUsuario rol) {
@@ -222,185 +243,167 @@ public class IncidenteService {
         }
     }
 
+    /** Uso interno (sin control de acceso). Desde la UI usar {@link #getIncidente}. */
     public Incidente getIncidentePorId(int id) {
         return incidenteDAO.buscar(id);
+    }
+
+    /** Devuelve el incidente solo si el actor tiene acceso a él. */
+    public Incidente getIncidente(int id, Usuario actor)
+            throws IncidenteException, PermisoDenegadoException {
+        Incidente inc = buscarIncidente(id);
+        if (!puedeAcceder(inc, actor)) {
+            throw new PermisoDenegadoException("No tiene acceso a este incidente");
+        }
+        return inc;
+    }
+
+    public List<HistorialEstado> getHistorial(int incidenteId) {
+        return historialDAO.listarPorIncidente(incidenteId);
     }
 
     // -------------------------------------------------------------------------
     // Comentarios
     // -------------------------------------------------------------------------
 
-    /**
-     * [SEC-005] IDOR corregido: verifica que el usuario tenga acceso al incidente.
-     * [BUG-011] No permite comentar en incidentes CERRADOS.
-     */
     public boolean agregarComentario(int incidenteId, int usuarioId, String mensaje)
             throws IncidenteException, PermisoDenegadoException {
 
-        Incidente inc = incidenteDAO.buscar(incidenteId);
-        if (inc == null) {
-            throw new IncidenteException("Incidente no encontrado");
-        }
-
-        // [BUG-011] Bloquear comentarios en incidentes cerrados
+        Incidente inc = buscarIncidente(incidenteId);
         if (inc.getEstado() == EstadoIncidente.CERRADO) {
-            throw new IncidenteException(
-                "No se pueden agregar comentarios a un incidente cerrado");
+            throw new IncidenteException("No se pueden agregar comentarios a un incidente cerrado");
         }
+        validarTexto(mensaje, "El comentario", MAX_COMENTARIO);
 
-        // [SEC-012] Validar longitud
-        if (mensaje != null && mensaje.length() > MAX_COMENTARIO) {
-            throw new IncidenteException(
-                "El comentario no puede superar " + MAX_COMENTARIO + " caracteres");
-        }
-
-        // [SEC-005] Verificar autorización
-        Usuario usuario = usuarioDAO.buscar(usuarioId);
-        if (usuario == null) {
-            throw new PermisoDenegadoException("Usuario no encontrado");
-        }
-
-        boolean autorizado = usuario.getRol() == RolUsuario.ADMIN
-            || usuario.getRol() == RolUsuario.TECNICO
-            || inc.getUsuarioId() == usuarioId; // USUARIO solo en sus propios incidentes
-
-        if (!autorizado) {
-            throw new PermisoDenegadoException(
-                "No tiene permiso para comentar en este incidente");
+        Usuario usuario = buscarActor(usuarioId);
+        if (!puedeAcceder(inc, usuario)) {
+            throw new PermisoDenegadoException("No tiene permiso para comentar en este incidente");
         }
 
         Comentario comentario = new Comentario();
         comentario.setIncidenteId(incidenteId);
         comentario.setUsuarioId(usuarioId);
-        comentario.setMensaje(mensaje);
+        comentario.setMensaje(mensaje.trim());
         comentario.setFecha(LocalDateTime.now());
         return comentarioDAO.crear(comentario) > 0;
     }
 
-    /**
-     * [SEC-005] IDOR corregido: solo devuelve comentarios si el usuario tiene acceso.
-     */
     public List<String> getComentarios(int incidenteId, int usuarioId, RolUsuario rol)
             throws IncidenteException, PermisoDenegadoException {
 
-        Incidente inc = incidenteDAO.buscar(incidenteId);
-        if (inc == null) {
-            throw new IncidenteException("Incidente no encontrado");
-        }
-
-        boolean autorizado = rol == RolUsuario.ADMIN
-            || rol == RolUsuario.TECNICO
-            || inc.getUsuarioId() == usuarioId;
-
-        if (!autorizado) {
+        Incidente inc = buscarIncidente(incidenteId);
+        if (!puedeAcceder(inc, usuarioId, rol)) {
             throw new PermisoDenegadoException(
                 "No tiene permiso para ver los comentarios de este incidente");
         }
 
-        List<Comentario> comentarios = comentarioDAO.listarPorIncidente(incidenteId);
         List<String> resultado = new ArrayList<>();
-        for (Comentario c : comentarios) {
-            resultado.add("[" + c.getFecha() + "] Usuario " +
-                          c.getUsuarioId() + ": " + c.getMensaje());
+        for (Comentario c : comentarioDAO.listarPorIncidente(incidenteId)) {
+            Usuario autor = usuarioDAO.buscar(c.getUsuarioId());
+            String nombre = autor != null ? autor.getNombre() : "Usuario " + c.getUsuarioId();
+            resultado.add("[" + c.getFecha().withNano(0) + "] " + nombre + ": " + c.getMensaje());
         }
         return resultado;
     }
 
     // -------------------------------------------------------------------------
-    // Cambiar estado
+    // Helpers
     // -------------------------------------------------------------------------
 
-    /**
-     * [BUG-002] [BUG-003] Verifica autorización: ADMIN puede cambiar cualquier
-     *            incidente; TECNICO solo los que tiene asignados.
-     * [BUG-004] Valida el flujo de estados permitido:
-     *            PENDIENTE   → EN_PROCESO
-     *            EN_PROCESO  → RESUELTO | CERRADO (técnico puede cerrar directamente)
-     *            RESUELTO    → CERRADO
-     *            CERRADO     → no se admite ninguna transición
-     */
-    public boolean cambiarEstado(int incidenteId, EstadoIncidente nuevoEstado, int usuarioId)
-            throws IncidenteException, PermisoDenegadoException {
-
-        Incidente inc = incidenteDAO.buscar(incidenteId);
+    private Incidente buscarIncidente(int id) throws IncidenteException {
+        Incidente inc = incidenteDAO.buscar(id);
         if (inc == null) {
             throw new IncidenteException("Incidente no encontrado");
         }
+        return inc;
+    }
 
-        // [BUG-002] [BUG-003] Verificar autorización por rol
+    private Usuario buscarActor(int usuarioId) throws PermisoDenegadoException {
         Usuario actor = usuarioDAO.buscar(usuarioId);
         if (actor == null) {
             throw new PermisoDenegadoException("Usuario no encontrado");
         }
+        return actor;
+    }
 
+    private boolean puedeAcceder(Incidente inc, Usuario actor) {
+        return actor != null && puedeAcceder(inc, actor.getId(), actor.getRol());
+    }
+
+    /** ADMIN: todos. TECNICO: los asignados. USUARIO: los propios. */
+    private boolean puedeAcceder(Incidente inc, int usuarioId, RolUsuario rol) {
+        if (rol == RolUsuario.ADMIN) return true;
+        if (rol == RolUsuario.TECNICO) return Objects.equals(inc.getTecnicoId(), usuarioId);
+        return inc.getUsuarioId() == usuarioId;
+    }
+
+    private void exigirAdminOTecnicoAsignado(Incidente inc, Usuario actor, String mensaje)
+            throws PermisoDenegadoException {
         boolean esAdmin           = actor.getRol() == RolUsuario.ADMIN;
         boolean esTecnicoAsignado = actor.getRol() == RolUsuario.TECNICO &&
-                                    Objects.equals(inc.getTecnicoId(), usuarioId);
-
+                                    Objects.equals(inc.getTecnicoId(), actor.getId());
         if (!esAdmin && !esTecnicoAsignado) {
-            throw new PermisoDenegadoException(
-                "No está autorizado para cambiar el estado de este incidente. " +
-                "Solo el técnico asignado o un administrador puede hacerlo.");
+            throw new PermisoDenegadoException(mensaje);
+        }
+    }
+
+    private static void validarTexto(String texto, String campo, int max) throws IncidenteException {
+        if (texto == null || texto.trim().isEmpty()) {
+            throw new IncidenteException(campo + " es obligatorio/a");
+        }
+        if (texto.trim().length() > max) {
+            throw new IncidenteException(campo + " no puede superar " + max + " caracteres");
+        }
+    }
+
+    /** Persiste el nuevo estado, guarda la fecha de resolución y registra el historial. */
+    private boolean aplicarEstado(Incidente inc, EstadoIncidente nuevo, int usuarioId) {
+        EstadoIncidente anterior = inc.getEstado();
+        LocalDateTime ahora = LocalDateTime.now();
+
+        inc.setEstado(nuevo);
+        inc.setFechaActualizacion(ahora);
+        if (nuevo == EstadoIncidente.RESUELTO) {
+            inc.setFechaResolucion(ahora);
         }
 
-        // [BUG-004] Validar transición de estado
-        validarTransicion(inc.getEstado(), nuevoEstado);
-
-        inc.setEstado(nuevoEstado);
-        inc.setFechaActualizacion(LocalDateTime.now());
-
-        if (nuevoEstado == EstadoIncidente.RESUELTO) {
-            Comentario comentario = new Comentario();
-            comentario.setIncidenteId(incidenteId);
-            comentario.setUsuarioId(usuarioId);
-            comentario.setMensaje("Estado cambiado a: " + nuevoEstado);
-            comentario.setFecha(LocalDateTime.now());
-            comentarioDAO.crear(comentario);
+        boolean ok = incidenteDAO.actualizar(inc);
+        if (ok) {
+            registrarCambio(inc.getId(), anterior, nuevo, usuarioId);
         }
-        return incidenteDAO.actualizar(inc);
+        return ok;
+    }
+
+    private void registrarCambio(int incidenteId, EstadoIncidente anterior,
+                                 EstadoIncidente nuevo, int usuarioId) {
+        historialDAO.registrar(new HistorialEstado(
+            0, incidenteId, anterior, nuevo, usuarioId, LocalDateTime.now()));
     }
 
     /**
-     * [BUG-004] Define las transiciones de estado válidas.
-     * Flujo permitido:
+     * Transiciones válidas:
      *   PENDIENTE  → EN_PROCESO
-     *   EN_PROCESO → RESUELTO
-     *   EN_PROCESO → CERRADO  (cierre directo por admin/tecnico si es necesario)
+     *   EN_PROCESO → RESUELTO | CERRADO
      *   RESUELTO   → CERRADO
-     * Cualquier otra transición lanza excepción.
+     *   CERRADO    → (ninguna)
      */
-    private void validarTransicion(EstadoIncidente estadoActual, EstadoIncidente nuevoEstado)
+    private void validarTransicion(EstadoIncidente actual, EstadoIncidente nuevo)
             throws IncidenteException {
 
-        if (estadoActual == nuevoEstado) {
-            throw new IncidenteException(
-                "El incidente ya se encuentra en estado " + estadoActual.name());
+        if (actual == nuevo) {
+            throw new IncidenteException("El incidente ya se encuentra en estado " + actual.name());
         }
 
-        boolean transicionValida;
-        switch (estadoActual) {
-            case PENDIENTE:
-                transicionValida = nuevoEstado == EstadoIncidente.EN_PROCESO;
-                break;
-            case EN_PROCESO:
-                transicionValida = nuevoEstado == EstadoIncidente.RESUELTO
-                                || nuevoEstado == EstadoIncidente.CERRADO;
-                break;
-            case RESUELTO:
-                transicionValida = nuevoEstado == EstadoIncidente.CERRADO;
-                break;
-            case CERRADO:
-                // Un incidente cerrado no puede cambiar de estado
-                transicionValida = false;
-                break;
-            default:
-                transicionValida = false;
-        }
+        boolean valida = switch (actual) {
+            case PENDIENTE  -> nuevo == EstadoIncidente.EN_PROCESO;
+            case EN_PROCESO -> nuevo == EstadoIncidente.RESUELTO || nuevo == EstadoIncidente.CERRADO;
+            case RESUELTO   -> nuevo == EstadoIncidente.CERRADO;
+            case CERRADO    -> false;
+        };
 
-        if (!transicionValida) {
+        if (!valida) {
             throw new IncidenteException(
-                "Transición de estado no permitida: " +
-                estadoActual.name() + " → " + nuevoEstado.name() + ". " +
+                "Transición de estado no permitida: " + actual.name() + " → " + nuevo.name() + ". " +
                 "Flujo válido: PENDIENTE → EN_PROCESO → RESUELTO → CERRADO");
         }
     }
